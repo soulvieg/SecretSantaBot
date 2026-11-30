@@ -146,6 +146,48 @@ async def send_panels(
     return sent, failed
 
 
+async def resend_panel(bot: commands.Bot, participant_id: int) -> bool:
+    """Send the setup panel again, editing the stored message when it still exists."""
+    with get_session() as session:
+        participant = session.get(Participant, participant_id)
+        if participant is None:
+            return False
+        circle = session.get(Circle, participant.circle_id)
+        if circle is None:
+            return False
+        user = session.get(User, participant.user_id)
+        if user is None or not user.discord_id:
+            return False
+        discord_id = user.discord_id
+        panel_id = participant.panel_msg_id
+        embed, view = render_panel(session, participant, circle)
+
+    try:
+        target = await bot.fetch_user(int(discord_id))
+    except (ValueError, discord.HTTPException):
+        return False
+
+    if panel_id is not None:
+        try:
+            channel = target.dm_channel or await target.create_dm()
+            await channel.get_partial_message(panel_id).edit(embed=embed, view=view)
+            return True
+        except discord.HTTPException:
+            # The old panel is gone or the DM is closed: try a fresh message below.
+            pass
+
+    try:
+        message = await target.send(embed=embed, view=view)
+    except discord.HTTPException:
+        return False
+
+    with get_session() as session:
+        stored = session.get(Participant, participant_id)
+        if stored is not None:
+            set_panel_message(session, stored, message.id)
+    return True
+
+
 class PanelView(discord.ui.View):
     def __init__(self) -> None:
         super().__init__(timeout=None)
@@ -246,7 +288,7 @@ class PanelView(discord.ui.View):
             return
         if len(others) > MAX_EXCLUSION_OPTIONS:
             await interaction.response.send_message(
-                "There are too many participants to list here. Ask the organizer.",
+                "There are too many participants to list here, you can choose only two participants.",
                 ephemeral=True,
             )
             return

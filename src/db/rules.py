@@ -113,6 +113,22 @@ def active_count(session: Session, circle_id: int) -> int:
     return session.scalar(query) or 0
 
 
+def active_participant_for(
+    session: Session, circle_id: int, discord_id: str
+) -> Participant | None:
+    """The participant of this circle behind a Discord id, if still in."""
+    query = (
+        sa.select(Participant)
+        .join(User, Participant.user_id == User.id)
+        .where(
+            Participant.circle_id == circle_id,
+            Participant.withdrawn_at.is_(None),
+            User.discord_id == discord_id,
+        )
+    )
+    return session.scalar(query)
+
+
 def active_participants(session: Session, circle_id: int) -> list[Participant]:
     query = (
         sa.select(Participant)

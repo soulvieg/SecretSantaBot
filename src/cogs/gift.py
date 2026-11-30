@@ -38,7 +38,7 @@ def reveal_embed(
     embed = discord.Embed(
         title=f"🎁 Your giftee for {circle_name}",
         color=discord.Color.green(),
-        description=f"You are the Secret Santa of <@{giftee_id}>. Keep it a secret!",
+        description=f"You are the Secret Santa of <@{giftee_id}>. Keep it a secret!🤫",
     )
     if budget:
         embed.add_field(name="Budget", value=f"{budget / 100:.2f} {currency}", inline=True)

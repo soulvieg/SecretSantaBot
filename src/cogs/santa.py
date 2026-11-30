@@ -5,7 +5,7 @@ from discord import app_commands
 from discord.ext import commands
 
 from cogs.gift import refresh_reveal_for, run_draw, send_reveal
-from cogs.profile import send_panels
+from cogs.profile import has_any_contact, resend_panel, send_panels
 from db.engine import get_session
 from db.models import Circle, User
 from db.rules import (
@@ -18,6 +18,7 @@ from db.rules import (
     NotOwner,
     OwnerCannotLeave,
     active_count,
+    active_participant_for,
     active_participants,
     add_participant_after_draw,
     assignment_for,
@@ -29,12 +30,13 @@ from db.rules import (
     find_circle,
     join_circle,
     leave_circle,
+    load_contact,
     owner_discord_id,
     role_of,
     set_card,
 )
 from times import optional_parse
-from ui.cards import join_card, status_card
+from ui.cards import join_card, participants_embed, status_card
 
 
 class CreateCircleModal(discord.ui.Modal, title="New secret santa event"):
@@ -276,6 +278,45 @@ class Santa(commands.Cog):
             embed = status_card(circle, active_count(session, circle.id), owner_discord_id(session, circle), role_of(session, circle, str(interaction.user.id)))
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @santa.command(name="participants", description="List the people who joined the event")
+    @app_commands.describe(name="Event name; defaults to the event in this channel")
+    async def participants(self, interaction: discord.Interaction, name: str | None = None) -> None:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("Run this inside a server!", ephemeral=True)
+            return
+        outcome = "ok"
+        embed: discord.Embed | None = None
+        with get_session() as session:
+            circle = find_circle(session, interaction.guild_id, name, interaction.channel_id)
+            if circle is None:
+                outcome = "not_found"
+            elif role_of(session, circle, str(interaction.user.id)) != "organizer":
+                outcome = "not_owner"
+            else:
+                rows: list[tuple[str, bool, bool, bool]] = []
+                for participant in active_participants(session, circle.id):
+                    user = session.get(User, participant.user_id)
+                    if user is None or not user.discord_id:
+                        continue
+                    rows.append(
+                        (
+                            user.discord_id,
+                            participant.ready,
+                            has_any_contact(load_contact(session, participant)),
+                            user.id == circle.owner_id,
+                        )
+                    )
+                embed = participants_embed(circle, rows)
+        if outcome == "not_found":
+            await interaction.response.send_message("No event found", ephemeral=True)
+            return
+        if outcome == "not_owner":
+            await interaction.response.send_message(
+                "Only the organizer can see the participant list.", ephemeral=True
+            )
+            return
+        if embed is not None:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @santa.command(name="close_signup", description="Close signups and start collecting info")
     @app_commands.describe(name="Event name; default to the event in this channel")
@@ -435,6 +476,109 @@ class Santa(commands.Cog):
         if not reveal_ok:
             report += "\nI couldn't DM them their giftee either."
         await interaction.followup.send(report, ephemeral=True)
+
+    @santa.command(name="resend", description="Send the setup panel or the reveal DM again")
+    @app_commands.describe(
+        member="Who to resend to; defaults to everyone still missing the panel",
+        name="Event name; defaults to the event in this channel",
+    )
+    async def resend(
+        self,
+        interaction: discord.Interaction,
+        member: discord.Member | None = None,
+        name: str | None = None,
+    ) -> None:
+        if interaction.guild_id is None:
+            await interaction.response.send_message("Run this inside a server!", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+
+        outcome = "ok"
+        phase = ""
+        targets: list[tuple[int, str]] = []
+        assignment_id: int | None = None
+        with get_session() as session:
+            circle = find_circle(session, interaction.guild_id, name, interaction.channel_id)
+            if circle is None:
+                outcome = "not_found"
+            elif role_of(session, circle, str(interaction.user.id)) != "organizer":
+                outcome = "not_owner"
+            elif circle.status == "open":
+                outcome = "still_open"
+            elif circle.status == "closed":
+                outcome = "closed"
+            elif circle.status == "collecting":
+                phase = "collecting"
+                if member is not None:
+                    participant = active_participant_for(session, circle.id, str(member.id))
+                    chosen = [participant] if participant is not None else []
+                    if not chosen:
+                        outcome = "not_participant"
+                else:
+                    chosen = [
+                        p for p in active_participants(session, circle.id) if not p.ready
+                    ]
+                    if not chosen:
+                        outcome = "all_ready"
+                for participant in chosen:
+                    user = session.get(User, participant.user_id)
+                    if user is not None and user.discord_id:
+                        targets.append((participant.id, user.discord_id))
+            else:
+                phase = "drawn"
+                if member is None:
+                    outcome = "need_member"
+                else:
+                    participant = active_participant_for(session, circle.id, str(member.id))
+                    if participant is None:
+                        outcome = "not_participant"
+                    else:
+                        assignment = assignment_for(session, circle.id, participant.id)
+                        if assignment is None:
+                            outcome = "no_assignment"
+                        else:
+                            assignment_id = assignment.id
+
+        if outcome != "ok":
+            messages = {
+                "not_found": "No event found",
+                "not_owner": "Only the organizer can resend",
+                "still_open": "Close signups first: panels are sent at that point",
+                "closed": "This event is closed",
+                "not_participant": "That person isn't in this event",
+                "all_ready": "Everyone already has the panel and is ready",
+                "need_member": "Names are drawn: say who to resend the reveal to, for example /santa resend member:@name",
+                "no_assignment": "That person has no assignment in this round",
+            }
+            await interaction.followup.send(messages[outcome], ephemeral=True)
+            return
+
+        if phase == "collecting":
+            sent = 0
+            failed: list[str] = []
+            for participant_id, discord_id in targets:
+                if await resend_panel(self.bot, participant_id):
+                    sent += 1
+                else:
+                    failed.append(discord_id)
+            report = f"Panel sent again to {sent}/{len(targets)} participants."
+            if failed:
+                report += "\nDM still closed for: " + ", ".join(
+                    f"<@{discord_id}>" for discord_id in failed
+                )
+            await interaction.followup.send(report, ephemeral=True)
+            return
+
+        if assignment_id is None:
+            await interaction.followup.send("That person has no assignment in this round", ephemeral=True)
+            return
+        delivered, discord_id = await send_reveal(self.bot, assignment_id)
+        if delivered:
+            await interaction.followup.send("Reveal sent again.", ephemeral=True)
+        else:
+            await interaction.followup.send(
+                f"I still can't DM <@{discord_id}>.", ephemeral=True
+            )
 
     @santa.command(name="ping", description="Health check")
     async def ping(self, interaction: discord.Interaction) -> None:

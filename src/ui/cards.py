@@ -38,3 +38,29 @@ def status_card(circle: Circle, participants: int, owner_id: str, identity: str)
     embed = join_card(circle=circle, participants=participants, owner_id=owner_id)
     embed.add_field(name="You are", value=identity, inline=False)
     return embed
+
+
+def participants_embed(
+    circle: Circle, rows: list[tuple[str, bool, bool, bool]], max_lines: int = 20
+) -> discord.Embed:
+    """rows: (discord_id, ready, has_contact, is_owner)."""
+    ready = sum(1 for _, is_ready, _, _ in rows if is_ready)
+    embed = discord.Embed(
+        title=f"🎅 {circle.name} — participants",
+        color=discord.Color.red(),
+    )
+    lines: list[str] = []
+    for discord_id, is_ready, has_contact, is_owner in rows[:max_lines]:
+        marks = ["✅ ready" if is_ready else "⏳ not ready"]
+        marks.append("address saved" if has_contact else "no address")
+        if is_owner:
+            marks.append("organizer")
+        lines.append(f"<@{discord_id}> — {', '.join(marks)}")
+    if len(rows) > max_lines:
+        lines.append(f"…and {len(rows) - max_lines} more")
+    embed.add_field(
+        name=f"Participants ({len(rows)}, {ready} ready)",
+        value="\n".join(lines)[:1020] if lines else "Nobody yet",
+        inline=False,
+    )
+    return embed
